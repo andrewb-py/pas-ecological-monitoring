@@ -9,12 +9,24 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 ROOT = Path(__file__).resolve().parent
 MART_PATH = ROOT / "data" / "gold" / "mart_pm10_weather.parquet"
 OUTPUT_DIR = ROOT / "data" / "forecast"
-TARGET_STATION = "PL0140A"
-HORIZON_HOURS = 24
-TRAIN_SHARE = 0.70
+CONFIG_PATH = ROOT / "forecast.json"
 
 
-def load_mart():
+def load_config():
+    if not CONFIG_PATH.is_file():
+        raise FileNotFoundError(f"не найден файл настроек {CONFIG_PATH}")
+    with CONFIG_PATH.open("r", encoding="utf-8") as file:
+        config = json.load(file)
+    station_id = str(config["station_id"]).strip()
+    horizon_hours = int(config["horizon_hours"])
+    train_share = float(config["train_share"])
+    model_settings = config["random_forest"]
+    if not station_id or horizon_hours < 1 or not 0.5 <= train_share < 0.9:
+        raise ValueError("проверьте station_id, horizon_hours и train_share в forecast.json")
+    return station_id, horizon_hours, train_share, model_settings
+
+
+def load_mart(target_station):
     if not MART_PATH.is_file():
         raise FileNotFoundError(
             f"не найдена витрина {MART_PATH}; сначала выполните python process.py"
@@ -29,9 +41,9 @@ def load_mart():
     if missing:
         raise ValueError("в витрине отсутствуют поля: " + ", ".join(missing))
 
-    frame = frame.loc[frame["station_id"] == TARGET_STATION].copy()
+    frame = frame.loc[frame["station_id"] == target_station].copy()
     if frame.empty:
-        raise ValueError(f"в Gold-витрине нет станции {TARGET_STATION}")
+        raise ValueError(f"в Gold-витрине нет станции {target_station}")
     frame["timestamp"] = pd.to_datetime(frame["timestamp"])
     frame = frame.sort_values("timestamp")
     if frame["timestamp"].duplicated().any():
@@ -39,7 +51,7 @@ def load_mart():
     return frame
 
 
-def build_features(frame):
+def build_features(frame, horizon_hours):
     start = frame["timestamp"].min().floor("h")
     end = frame["timestamp"].max().floor("h")
     full_index = pd.date_range(start=start, end=end, freq="h")
@@ -64,11 +76,11 @@ def build_features(frame):
     for source, target in weather_columns.items():
         features[target] = hourly[source].astype(float)
 
-    forecast_time = full_index + pd.Timedelta(hours=HORIZON_HOURS)
+    forecast_time = full_index + pd.Timedelta(hours=horizon_hours)
     features["target_hour"] = forecast_time.hour
     features["target_weekday"] = forecast_time.day_of_week
     features["target_time"] = forecast_time
-    features["actual_pm10"] = y.shift(-HORIZON_HOURS)
+    features["actual_pm10"] = y.shift(-horizon_hours)
 
     feature_columns = [column for column in features.columns if column not in {"target_time", "actual_pm10"}]
     dataset = features.dropna(subset=feature_columns + ["actual_pm10"]).copy()
@@ -85,14 +97,15 @@ def calculate_metrics(actual, predicted):
 
 
 def main():
-    frame = load_mart()
-    dataset, feature_columns, full_index = build_features(frame)
+    target_station, horizon_hours, train_share, model_settings = load_config()
+    frame = load_mart(target_station)
+    dataset, feature_columns, full_index = build_features(frame, horizon_hours)
     if len(dataset) < 100:
         raise ValueError(
             f"после подготовки осталось только {len(dataset)} строк; для временной проверки недостаточно наблюдений"
         )
 
-    split_position = int(len(full_index) * TRAIN_SHARE)
+    split_position = int(len(full_index) * train_share)
     split_time = full_index[split_position]
     train = dataset.loc[dataset["target_time"] <= split_time]
     test = dataset.loc[dataset.index >= split_time]
@@ -109,13 +122,7 @@ def main():
 
     baseline_prediction = test["pm10_now"].to_numpy()
 
-    model = RandomForestRegressor(
-        n_estimators=300,
-        max_depth=6,
-        min_samples_leaf=3,
-        random_state=42,
-        n_jobs=-1,
-    )
+    model = RandomForestRegressor(**model_settings)
     model.fit(x_train, y_train)
     model_prediction = model.predict(x_test)
 
@@ -136,10 +143,10 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     predictions.to_parquet(OUTPUT_DIR / "predictions.parquet", index=False)
     metrics = {
-        "station_id": TARGET_STATION,
-        "horizon_hours": HORIZON_HOURS,
-        "validation": "chronological holdout; train labels available no later than split time; 24-hour gap before test forecasts",
-        "train_share": TRAIN_SHARE,
+        "station_id": target_station,
+        "horizon_hours": horizon_hours,
+        "validation": "chronological holdout; train labels end at split time; each test forecast targets the value 24 hours later",
+        "train_share": train_share,
         "split_time": split_time.isoformat(),
         "total_source_rows": int(len(frame)),
         "usable_supervised_rows": int(len(dataset)),
@@ -161,8 +168,8 @@ def main():
     )
 
     print("Прогнозирование завершено.")
-    print(f"Станция: {TARGET_STATION}")
-    print(f"Горизонт прогноза: {HORIZON_HOURS} часа")
+    print(f"Станция: {target_station}")
+    print(f"Горизонт прогноза: {horizon_hours} часа")
     print(f"Исходных измерений: {len(frame)}")
     print(f"Строк после подготовки признаков: {len(dataset)}")
     print(f"Временная граница проверки: {split_time}")
